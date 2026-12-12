@@ -9,6 +9,7 @@ import { MAX_MISSED, missCount, type QuestionWithAttempts } from "@/lib/missed";
 import { buildManualPrompt, parsePastedQuiz, toQuestionRows } from "@/lib/prompts";
 import type { Photo, Question, Topic } from "@/lib/types";
 import { BackLink, Card, Page, buttonClass, inputClass } from "@/components/ui";
+import { ReadingPanel } from "@/components/ReadingPanel";
 
 type PhotoWithUrl = Photo & { url?: string };
 type TopicWithSubject = Topic & { subjects: { name: string } | null };
@@ -23,6 +24,8 @@ export default function TopicPage() {
   const [photos, setPhotos] = useState<PhotoWithUrl[]>([]);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [misses, setMisses] = useState<Record<string, number>>({});
+  // Nota del último simulacro entregado del tema; null si no hay.
+  const [lastExamScore, setLastExamScore] = useState<number | null>(null);
   const [uploading, setUploading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [message, setMessage] = useState("");
@@ -32,12 +35,20 @@ export default function TopicPage() {
   const [copied, setCopied] = useState(false);
 
   async function load() {
-    const [{ data: t }, { data: p }, { data: q }] = await Promise.all([
+    const [{ data: t }, { data: p }, { data: q }, { data: e }] = await Promise.all([
       supabase.from("topics").select("*, subjects(name)").eq("id", id).single(),
       supabase.from("photos").select("*").eq("topic_id", id).order("created_at"),
       supabase.from("questions").select("*, attempts(correct)").eq("topic_id", id).eq("retired", false).order("created_at"),
+      supabase
+        .from("exams")
+        .select("score")
+        .eq("topic_id", id)
+        .not("finished_at", "is", null)
+        .order("finished_at", { ascending: false })
+        .limit(1),
     ]);
     setTopic(t);
+    setLastExamScore(e?.[0] ? Number(e[0].score) : null);
     const rows = (q ?? []) as QuestionWithAttempts[];
     setQuestions(rows);
     setMisses(Object.fromEntries(rows.map((question) => [question.id, missCount(question)])));
@@ -166,6 +177,8 @@ export default function TopicPage() {
   if (!topic) return <Page>Cargando…</Page>;
   const pending = photos.filter((p) => !p.extracted_text).length;
   const missedCount = questions.filter((q) => misses[q.id] > 0).length;
+  // El simulacro se basa en las transcripciones, que existen tras crear el quiz con fotos.
+  const hasNotes = topic.kind !== "lectura" && photos.some((p) => p.extracted_text);
 
   return (
     <Page>
@@ -199,12 +212,21 @@ export default function TopicPage() {
           href={`/jugar?tema=${id}&modo=falladas`}
           className="block text-center rounded-2xl bg-k-yellow text-gray-900 text-lg font-black py-3 -mt-2 mb-4 shadow active:scale-95 transition"
         >
-          🔁 Repasar las que más fallas ({Math.min(missedCount, MAX_MISSED)})
+          🔁 Repasar las que aún cuestan ({Math.min(missedCount, MAX_MISSED)})
+        </Link>
+      )}
+      {hasNotes && (
+        <Link
+          href={`/simulacro?tema=${id}`}
+          className="block text-center rounded-2xl bg-k-green text-white text-lg font-black py-3 mb-4 shadow active:scale-95 transition"
+        >
+          📝 Simulacro de examen
+          {lastExamScore !== null && <span className="block text-sm font-bold opacity-90">Último: {lastExamScore.toLocaleString("es")} / 10</span>}
         </Link>
       )}
 
       <Card className="mb-6">
-        <h2 className="font-black text-lg mb-3">1. Fotos de los apuntes</h2>
+        <h2 className="font-black text-lg mb-3">{topic.kind === "lectura" ? "1. Fotos del texto (opcional)" : "1. Fotos de los apuntes"}</h2>
         <div className="grid grid-cols-3 gap-2 mb-3">
           {photos.map((p) => (
             <div key={p.id} className="relative aspect-[3/4] rounded-lg overflow-hidden bg-white/5">
@@ -228,67 +250,79 @@ export default function TopicPage() {
         {uploading && <p className="text-sm text-muted mt-2">Subiendo…</p>}
       </Card>
 
-      <Card className="mb-6">
-        <h2 className="font-black text-lg mb-1">2. Crear preguntas con Claude.ai</h2>
-        <ol className="text-sm text-muted list-decimal pl-5 mb-3 space-y-1">
-          <li>Copia el prompt y pégalo en un chat nuevo de claude.ai.</li>
-          <li>Adjunta en ese chat las mismas fotos del tema.</li>
-          <li>Copia la respuesta completa de Claude y pégala aquí abajo.</li>
-        </ol>
-        <button onClick={copyPrompt} className={`${buttonClass} w-full py-3 mb-3`}>
-          {copied ? "✓ Prompt copiado" : "📋 Copiar prompt"}
-        </button>
-        <textarea
-          className={`${inputClass} font-mono text-xs`}
-          rows={5}
-          placeholder="Pega aquí la respuesta de Claude (el bloque JSON)"
-          value={pasted}
-          onChange={(e) => setPasted(e.target.value)}
+      {topic.kind === "lectura" ? (
+        <ReadingPanel
+          topicId={id}
+          subject={topic.subjects?.name ?? ""}
+          topic={topic.title}
+          newPhotoIds={photos.filter((p) => !p.extracted_text).map((p) => p.id)}
+          onChanged={load}
         />
-        <button disabled={!pasted.trim()} onClick={importPasted} className={`${buttonClass} w-full py-3 mt-2 !bg-k-green`}>
-          ⬇️ Importar preguntas
-        </button>
-        {message && <p className="mt-3 font-semibold">{message}</p>}
-        <details className="mt-4 text-sm">
-          <summary className="text-muted cursor-pointer">Generar automáticamente (requiere API key de Claude)</summary>
-          <button disabled={!pending || generating} onClick={generate} className={`${buttonClass} w-full py-2 mt-2 !bg-k-blue`}>
-            {generating ? "🤖 Leyendo tus apuntes… (puede tardar 1 minuto)" : pending ? `✨ Generar con ${pending} foto(s) nueva(s)` : "Sube fotos nuevas para generar más"}
-          </button>
-        </details>
-      </Card>
-
-      {questions.length > 0 && (
+      ) : (
         <>
-          <h2 className="font-black text-lg mb-1">3. Revisa las preguntas</h2>
-          <p className="text-sm text-muted mb-3">La IA puede leer mal la letra a mano: corrige o borra lo que no esté bien.</p>
-          <div className="space-y-3">
-            {questions.map((q, i) =>
-              editing === q.id ? (
-                <QuestionEditor key={q.id} question={q} onSave={saveQuestion} onCancel={() => setEditing(null)} />
-              ) : (
-                <Card key={q.id}>
-                  <p className="font-bold mb-2">
-                    {i + 1}. {q.prompt}
-                    {misses[q.id] > 0 && (
-                      <span className="ml-2 text-xs font-bold text-k-red whitespace-nowrap">✕ {misses[q.id]} {misses[q.id] === 1 ? "fallo" : "fallos"}</span>
-                    )}
-                  </p>
-                  <ul className="text-sm space-y-1 mb-2">
-                    {q.options.map((o, j) => (
-                      <li key={j} className={j === q.correct_index ? "font-bold text-k-green" : "text-muted"}>
-                        {j === q.correct_index ? "✓" : "·"} {o}
-                      </li>
-                    ))}
-                  </ul>
-                  <p className="text-xs text-muted italic mb-2">{q.explanation}</p>
-                  <div className="flex gap-4 text-sm font-bold">
-                    <button onClick={() => setEditing(q.id)} className="text-k-blue">Editar</button>
-                    <button onClick={() => deleteQuestion(q.id)} className="text-k-red">Borrar</button>
-                  </div>
-                </Card>
-              ),
-            )}
-          </div>
+        <Card className="mb-6">
+          <h2 className="font-black text-lg mb-1">2. Crear preguntas con Claude.ai</h2>
+          <ol className="text-sm text-muted list-decimal pl-5 mb-3 space-y-1">
+            <li>Copia el prompt y pégalo en un chat nuevo de claude.ai.</li>
+            <li>Adjunta en ese chat las mismas fotos del tema.</li>
+            <li>Copia la respuesta completa de Claude y pégala aquí abajo.</li>
+          </ol>
+          <button onClick={copyPrompt} className={`${buttonClass} w-full py-3 mb-3`}>
+            {copied ? "✓ Prompt copiado" : "📋 Copiar prompt"}
+          </button>
+          <textarea
+            className={`${inputClass} font-mono text-xs`}
+            rows={5}
+            placeholder="Pega aquí la respuesta de Claude (el bloque JSON)"
+            value={pasted}
+            onChange={(e) => setPasted(e.target.value)}
+          />
+          <button disabled={!pasted.trim()} onClick={importPasted} className={`${buttonClass} w-full py-3 mt-2 !bg-k-green`}>
+            ⬇️ Importar preguntas
+          </button>
+          {message && <p className="mt-3 font-semibold">{message}</p>}
+          <details className="mt-4 text-sm">
+            <summary className="text-muted cursor-pointer">Generar automáticamente (requiere API key de Claude)</summary>
+            <button disabled={!pending || generating} onClick={generate} className={`${buttonClass} w-full py-2 mt-2 !bg-k-blue`}>
+              {generating ? "🤖 Leyendo tus apuntes… (puede tardar 1 minuto)" : pending ? `✨ Generar con ${pending} foto(s) nueva(s)` : "Sube fotos nuevas para generar más"}
+            </button>
+          </details>
+        </Card>
+
+        {questions.length > 0 && (
+          <>
+            <h2 className="font-black text-lg mb-1">3. Revisa las preguntas</h2>
+            <p className="text-sm text-muted mb-3">La IA puede leer mal la letra a mano: corrige o borra lo que no esté bien.</p>
+            <div className="space-y-3">
+              {questions.map((q, i) =>
+                editing === q.id ? (
+                  <QuestionEditor key={q.id} question={q} onSave={saveQuestion} onCancel={() => setEditing(null)} />
+                ) : (
+                  <Card key={q.id}>
+                    <p className="font-bold mb-2">
+                      {i + 1}. {q.prompt}
+                      {misses[q.id] > 0 && (
+                        <span className="ml-2 text-xs font-bold text-k-red whitespace-nowrap">✕ {misses[q.id]} {misses[q.id] === 1 ? "fallo" : "fallos"}</span>
+                      )}
+                    </p>
+                    <ul className="text-sm space-y-1 mb-2">
+                      {q.options.map((o, j) => (
+                        <li key={j} className={j === q.correct_index ? "font-bold text-k-green" : "text-muted"}>
+                          {j === q.correct_index ? "✓" : "·"} {o}
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="text-xs text-muted italic mb-2">{q.explanation}</p>
+                    <div className="flex gap-4 text-sm font-bold">
+                      <button onClick={() => setEditing(q.id)} className="text-k-blue">Editar</button>
+                      <button onClick={() => deleteQuestion(q.id)} className="text-k-red">Borrar</button>
+                    </div>
+                  </Card>
+                ),
+              )}
+            </div>
+          </>
+        )}
         </>
       )}
 

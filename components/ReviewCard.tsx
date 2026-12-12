@@ -1,7 +1,10 @@
 import Link from "next/link";
 import { Rocket, Star } from "@/components/art";
+import { CHALLENGE_SIZE } from "@/lib/challenge";
 
-export function ReviewCard({ dueCount }: { dueCount: number }) {
+// Reto de hoy: lo que toca repasar y, si es poco, preguntas de exámenes cercanos.
+export function ReviewCard({ dueCount, examCount }: { dueCount: number; examCount: number }) {
+  const size = Math.min(CHALLENGE_SIZE, dueCount + examCount);
   return (
     <section className="relative overflow-hidden rounded-2xl bg-[#18181a] p-6 sm:p-8 mb-8 shadow-xl ring-1 ring-white/5">
       <svg viewBox="0 0 300 200" className="absolute right-0 bottom-0 h-full w-auto" aria-hidden>
@@ -16,22 +19,22 @@ export function ReviewCard({ dueCount }: { dueCount: number }) {
 
       <div className="relative max-w-[62%] sm:max-w-[65%]">
         <p className="text-[11px] sm:text-xs font-bold uppercase tracking-[0.18em] text-white/80 mb-2">
-          {dueCount ? "Sigue donde lo dejaste…" : "Estás al día"}
+          {size ? "Unos 10 minutos" : "Estás al día"}
         </p>
         <h2 className="text-2xl sm:text-3xl font-black text-white mb-2 leading-tight">
-          {dueCount ? "Repaso de hoy" : "Nada pendiente hoy"}
+          {size ? "Reto de hoy" : "Nada pendiente hoy"}
         </h2>
         <p className="text-sm text-white/85 mb-5">
-          {dueCount
-            ? `Tienes ${dueCount} pregunta${dueCount === 1 ? "" : "s"} para repasar hoy, así no se te olvidan antes del examen.`
+          {size
+            ? `${size} pregunta${size === 1 ? "" : "s"} para que no se te olvide lo que ya sabes. ¡Mantén tu racha!`
             : "Las preguntas que falles volverán aquí para repasarlas. ¡Elige un tema y juega!"}
         </p>
-        {dueCount > 0 && (
+        {size > 0 && (
           <Link
             href="/jugar?modo=repaso"
             className="inline-flex items-center gap-3 rounded-xl bg-[#1a7fe0] px-5 py-3 font-extrabold text-white shadow-lg active:scale-95 transition"
           >
-            Empezar repaso <span aria-hidden>→</span>
+            Empezar reto <span aria-hidden>→</span>
           </Link>
         )}
       </div>

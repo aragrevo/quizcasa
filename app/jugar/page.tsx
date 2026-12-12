@@ -4,15 +4,24 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { CHALLENGE_SIZE, examWindow } from "@/lib/challenge";
 import { nextReviewState } from "@/lib/leitner";
 import { mostMissed, type QuestionWithAttempts } from "@/lib/missed";
 import type { Lesson as LessonData } from "@/lib/prompts";
 import { shuffle } from "@/lib/shuffle";
+import { levelInfo, xpFor } from "@/lib/stats";
 import type { Question } from "@/lib/types";
 import { Lesson } from "@/components/Lesson";
+import { ReadingSummary } from "@/components/ReadingSummary";
 
-const SECONDS = 20;
 const MAX_QUESTIONS = 15;
+// Sin límite por pregunta: el tiempo solo se guarda como dato, con un tope para
+// que una pausa larga no infle los minutos del panel.
+const MAX_TIME_MS = 5 * 60 * 1000;
+// Tras este tiempo seguido jugando se sugiere un descanso al acabar la partida.
+const BREAK_AFTER_MS = 15 * 60 * 1000;
+const BREAK_MINUTES = 5;
+const SESSION_KEY = "quizcasa:session-ms";
 const ANSWER_STYLES = [
   { bg: "bg-k-red", shape: "▲" },
   { bg: "bg-k-blue", shape: "◆" },
@@ -20,11 +29,16 @@ const ANSWER_STYLES = [
   { bg: "bg-k-green", shape: "■" },
 ];
 
-// La materia y el tema van en cada pregunta porque el repaso mezcla temas.
-type PlayQuestion = Question & { topics: { title: string; subjects: { name: string } | null } | null };
-type Result = { question: PlayQuestion; chosen: number | null; chosenText: string | null; correct: boolean; points: number };
+// La materia y el tema van en cada pregunta porque el repaso mezcla temas; el
+// texto, para poder consultarlo en las preguntas de comprensión lectora.
+type PlayQuestion = Question & {
+  topics: { title: string; subjects: { name: string } | null } | null;
+  passages: { title: string; body: string } | null;
+};
+type PlayPassage = { id: string; topic_id: string; title: string; body: string; summary: { prompt: string } | null };
+type Result = { question: PlayQuestion; chosen: number; chosenText: string; correct: boolean; points: number };
 
-const QUESTION_FIELDS = "*, topics(title, subjects(name))";
+const QUESTION_FIELDS = "*, topics(title, subjects(name)), passages(title, body)";
 
 // Baraja las opciones (también Verdadero/Falso) en la copia que usa el juego, para que
 // el alumno no memorice la posición o el color de la respuesta. La BD no cambia.
@@ -51,8 +65,9 @@ function beep(ok: boolean) {
     const gain = ctx.createGain();
     osc.connect(gain);
     gain.connect(ctx.destination);
-    osc.frequency.value = ok ? 880 : 180;
-    osc.type = ok ? "triangle" : "sawtooth";
+    // El fallo suena suave y grave: equivocarse es parte de aprender, no un castigo.
+    osc.frequency.value = ok ? 880 : 300;
+    osc.type = ok ? "triangle" : "sine";
     gain.gain.setValueAtTime(0.15, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
     osc.start();
@@ -73,8 +88,12 @@ export default function PlayPage() {
 function Game() {
   const params = useSearchParams();
   const topicId = params.get("tema");
+  // Modo lectura: un texto de comprensión lectora y sus preguntas.
+  const passageId = params.get("lectura");
   // Modo "falladas": solo las preguntas del tema que más se han fallado.
   const missedMode = topicId !== null && params.get("modo") === "falladas";
+  // Para comparar con la partida anterior del mismo tema y modo.
+  const lastScoreKey = `quizcasa:last:${topicId ?? (passageId ? `lectura-${passageId}` : "reto")}:${missedMode ? "falladas" : "normal"}`;
   const supabase = createClient();
 
   const [questions, setQuestions] = useState<PlayQuestion[] | null>(null);
@@ -86,10 +105,23 @@ function Game() {
   const variantsRequested = useRef(false);
   // Repaso del tema que se hace siempre antes de jugarlo; null si no hay o falló.
   const [lesson, setLesson] = useState<LessonData | null>(null);
+  const [passage, setPassage] = useState<PlayPassage | null>(null);
+  // Capa con el texto de la pregunta actual (comprensión lectora).
+  const [showText, setShowText] = useState(false);
   const [index, setIndex] = useState(0);
-  const [phase, setPhase] = useState<"lesson" | "countdown" | "question" | "feedback" | "end">(topicId ? "lesson" : "countdown");
+  // "think": solo se ve el enunciado, para intentar recordar la respuesta antes de ver opciones.
+  // "reading": el texto de la lectura, sin tiempo, antes de las preguntas.
+  const [phase, setPhase] = useState<"lesson" | "reading" | "countdown" | "think" | "question" | "feedback" | "end">(
+    topicId ? "lesson" : passageId ? "reading" : "countdown",
+  );
   const [countdown, setCountdown] = useState(3);
-  const [timeLeft, setTimeLeft] = useState(SECONDS);
+  // XP antes de la partida, para avisar si sube de nivel; null si aún no se sabe.
+  const [xpBefore, setXpBefore] = useState<number | null>(null);
+  // % de la partida anterior de este tema y modo (null si no hay).
+  const [lastPct, setLastPct] = useState<number | null>(null);
+  // Tras jugar seguido mucho rato se sugiere un descanso; breakLeft = segundos que quedan si lo aceptó.
+  const [suggestBreak, setSuggestBreak] = useState(false);
+  const [breakLeft, setBreakLeft] = useState<number | null>(null);
   const [results, setResults] = useState<Result[]>([]);
   const [streak, setStreak] = useState(0);
   const startedAt = useRef(0);
@@ -117,7 +149,9 @@ function Game() {
 
   // Lee el repaso guardado del tema o lo crea. Si falla, se juega sin repaso.
   async function loadLesson(): Promise<LessonData | null> {
-    const { data } = await supabase.from("topics").select("lesson").eq("id", topicId).single();
+    const { data } = await supabase.from("topics").select("lesson, kind").eq("id", topicId).single();
+    // Los temas de lectura no tienen apuntes: el repaso es leer el texto.
+    if (data?.kind === "lectura") return null;
     if (data?.lesson) return data.lesson as LessonData;
     setLoadingText("Preparando el repaso del tema…");
     try {
@@ -146,14 +180,42 @@ function Game() {
         .eq("retired", false);
       const missed = mostMissed((data ?? []) as (PlayQuestion & QuestionWithAttempts)[]);
       qs = shuffle(missed.length ? await withVariants(missed) : missed).map(shuffleOptions);
-    } else {
-      let query = supabase.from("questions").select(QUESTION_FIELDS).eq("retired", false);
-      query = topicId ? query.eq("topic_id", topicId) : query.lte("next_review", new Date().toISOString());
-      const { data } = await query;
+    } else if (passageId) {
+      const [{ data: p }, { data }] = await Promise.all([
+        supabase.from("passages").select("id, topic_id, title, body, summary").eq("id", passageId).single(),
+        supabase.from("questions").select(QUESTION_FIELDS).eq("retired", false).eq("passage_id", passageId),
+      ]);
+      setPassage(p as PlayPassage | null);
+      qs = orderByDifficulty(shuffle((data ?? []) as PlayQuestion[]).slice(0, MAX_QUESTIONS).map(shuffleOptions));
+    } else if (topicId) {
+      const { data } = await supabase.from("questions").select(QUESTION_FIELDS).eq("retired", false).eq("topic_id", topicId);
       // Primero se elige una muestra al azar y luego se ordena: si se ordenara antes,
       // recortar a MAX_QUESTIONS dejaría siempre fuera las difíciles.
-      const sample = shuffle((data ?? []) as PlayQuestion[]).slice(0, MAX_QUESTIONS).map(shuffleOptions);
-      qs = topicId ? orderByDifficulty(sample) : sample;
+      qs = orderByDifficulty(shuffle((data ?? []) as PlayQuestion[]).slice(0, MAX_QUESTIONS).map(shuffleOptions));
+    } else {
+      // Reto de hoy: las que tocan por Leitner y, si faltan, las menos dominadas
+      // de temas con examen en los próximos días.
+      const { data: due } = await supabase
+        .from("questions")
+        .select(QUESTION_FIELDS)
+        .eq("retired", false)
+        .lte("next_review", new Date().toISOString());
+      const picked = shuffle((due ?? []) as PlayQuestion[]).slice(0, CHALLENGE_SIZE);
+      if (picked.length < CHALLENGE_SIZE) {
+        const exams = examWindow();
+        const { data: upcoming } = await supabase
+          .from("questions")
+          .select(`${QUESTION_FIELDS}, exam:topics!inner(exam_date)`)
+          .eq("retired", false)
+          .gte("exam.exam_date", exams.from)
+          .lte("exam.exam_date", exams.to);
+        const taken = new Set(picked.map((q) => q.id));
+        const extra = shuffle((upcoming ?? []) as PlayQuestion[])
+          .filter((q) => !taken.has(q.id))
+          .sort((a, b) => a.box - b.box);
+        picked.push(...extra.slice(0, CHALLENGE_SIZE - picked.length));
+      }
+      qs = shuffle(picked).map(shuffleOptions);
     }
     if (topicId && qs.length) {
       const l = await loadLesson();
@@ -161,14 +223,27 @@ function Game() {
       if (!l) setPhase("countdown");
     }
     setQuestions(qs);
+    const last = localStorage.getItem(lastScoreKey);
+    setLastPct(last === null ? null : Number(last));
+    // XP actual con conteos, sin traer todos los intentos.
+    const [{ count: answers }, { count: correct }, { count: exams }] = await Promise.all([
+      supabase.from("attempts").select("id", { count: "exact", head: true }),
+      supabase.from("attempts").select("id", { count: "exact", head: true }).eq("correct", true),
+      supabase.from("exams").select("id", { count: "exact", head: true }).not("finished_at", "is", null),
+    ]);
+    if (answers !== null && correct !== null) setXpBefore(xpFor(answers, correct, exams ?? 0));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topicId, missedMode]);
+  }, [topicId, missedMode, passageId]);
 
   useEffect(() => {
     loadQuestions();
   }, [loadQuestions]);
 
   function restart(qs: PlayQuestion[]) {
+    // La partida que acaba de terminar pasa a ser la referencia de la siguiente.
+    const correctCount = results.filter((r) => r.correct).length;
+    setLastPct(Math.round((correctCount / results.length) * 100));
+    setXpBefore((xp) => (xp === null ? null : xp + xpFor(results.length, correctCount)));
     setQuestions(qs.map(shuffleOptions));
     setIndex(0);
     setResults([]);
@@ -180,8 +255,7 @@ function Game() {
   useEffect(() => {
     if (phase !== "countdown" || !questions?.length) return;
     if (countdown === 0) {
-      setPhase("question");
-      setTimeLeft(SECONDS);
+      setPhase("think");
       startedAt.current = Date.now();
       return;
     }
@@ -190,51 +264,63 @@ function Game() {
   }, [phase, countdown, questions]);
 
   const answer = useCallback(
-    (chosen: number | null) => {
+    (chosen: number) => {
       if (!questions || phase !== "question") return;
       const q = questions[index];
-      const elapsed = Date.now() - startedAt.current;
+      const elapsed = Math.min(Date.now() - startedAt.current, MAX_TIME_MS);
       const correct = chosen === q.correct_index;
       const newStreak = correct ? streak + 1 : 0;
-      // Puntaje tipo Kahoot: 500 por acertar + hasta 500 por rapidez + bonus de racha.
-      const points = correct
-        ? 500 + Math.round(500 * Math.max(0, 1 - elapsed / (SECONDS * 1000))) + Math.min(newStreak - 1, 5) * 100
-        : 0;
+      // Puntos por esfuerzo, no por rapidez: 100 por responder, 400 más por
+      // acertar y bonus de racha. Pensar con calma no resta.
+      const points = 100 + (correct ? 400 + Math.min(newStreak - 1, 5) * 100 : 0);
       beep(correct);
       setStreak(newStreak);
-      setResults((r) => [...r, { question: q, chosen, chosenText: chosen === null ? null : q.options[chosen], correct, points }]);
+      setResults((r) => [...r, { question: q, chosen, chosenText: q.options[chosen], correct, points }]);
       setPhase("feedback");
+      sessionStorage.setItem(SESSION_KEY, String(Number(sessionStorage.getItem(SESSION_KEY) ?? 0) + elapsed));
 
-      supabase.from("attempts").insert({ question_id: q.id, correct, time_ms: Math.min(elapsed, SECONDS * 1000) }).then();
+      supabase.from("attempts").insert({ question_id: q.id, correct, time_ms: elapsed }).then();
       supabase.from("questions").update(nextReviewState(q.box, correct)).eq("id", q.id).then();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [questions, phase, index, streak],
   );
 
+  // Cuenta atrás del descanso, si lo aceptó.
   useEffect(() => {
-    if (phase !== "question") return;
-    if (timeLeft === 0) {
-      answer(null);
+    if (breakLeft === null) return;
+    if (breakLeft === 0) {
+      setBreakLeft(null);
+      setSuggestBreak(false);
       return;
     }
-    const t = setTimeout(() => setTimeLeft((s) => s - 1), 1000);
+    const t = setTimeout(() => setBreakLeft((s) => (s ?? 1) - 1), 1000);
     return () => clearTimeout(t);
-  }, [phase, timeLeft, answer]);
+  }, [breakLeft]);
+
+  function finish() {
+    const pct = Math.round((results.filter((r) => r.correct).length / results.length) * 100);
+    localStorage.setItem(lastScoreKey, String(pct));
+    if (Number(sessionStorage.getItem(SESSION_KEY) ?? 0) >= BREAK_AFTER_MS) {
+      sessionStorage.setItem(SESSION_KEY, "0");
+      setSuggestBreak(true);
+    }
+    setPhase("end");
+  }
 
   function next() {
     if (!questions) return;
     if (index + 1 >= questions.length) {
-      setPhase("end");
+      finish();
     } else {
       setIndex(index + 1);
-      setTimeLeft(SECONDS);
+      setShowText(false);
       startedAt.current = Date.now();
-      setPhase("question");
+      setPhase("think");
     }
   }
 
-  const backHref = topicId ? `/tema/${topicId}` : "/";
+  const backHref = topicId ? `/tema/${topicId}` : passage ? `/tema/${passage.topic_id}` : "/";
   const score = results.reduce((s, r) => s + r.points, 0);
 
   if (!questions) return <Screen>{loadingText}</Screen>;
@@ -249,6 +335,23 @@ function Game() {
     );
   }
 
+  if (phase === "reading" && passage) {
+    return (
+      <main className="min-h-dvh bg-k-purple text-white flex flex-col p-3 gap-3">
+        <div className="flex items-center justify-between font-black">
+          <Link href={backHref} className="opacity-70">✕</Link>
+          <span>📖 Lee con calma</span>
+          <span />
+        </div>
+        <ReadingText title={passage.title} body={passage.body} />
+        <button onClick={() => setPhase("countdown")} className="rounded-xl bg-white text-k-purple font-black py-4 text-xl">
+          Ya lo leí → Empezar
+        </button>
+        <p className="text-center text-sm opacity-80">Durante las preguntas podrás volver a ver el texto.</p>
+      </main>
+    );
+  }
+
   if (phase === "lesson" && lesson) {
     return <Lesson lesson={lesson} onDone={() => setPhase("countdown")} />;
   }
@@ -256,7 +359,7 @@ function Game() {
   if (phase === "countdown") {
     return (
       <Screen>
-        <p className="text-xl font-bold opacity-80 mb-4">{missedMode ? "Las que más fallas" : topicId ? "¿Listo?" : "Repaso de hoy"}</p>
+        <p className="text-xl font-bold opacity-80 mb-4">{missedMode ? "Las que aún cuestan" : topicId ? "¿Listo?" : "Reto de hoy"}</p>
         {notice && <p className="text-sm opacity-80 mb-4">{notice}</p>}
         <p key={countdown} className="text-9xl font-black animate-pop">{countdown || "¡Ya!"}</p>
       </Screen>
@@ -267,34 +370,80 @@ function Game() {
     const correctCount = results.filter((r) => r.correct).length;
     const pct = Math.round((correctCount / results.length) * 100);
     const missed = results.filter((r) => !r.correct);
+    const xpGained = xpFor(results.length, correctCount);
+    const levelAfter = xpBefore === null ? null : levelInfo(xpBefore + xpGained);
+    const levelUp = xpBefore !== null && levelAfter !== null && levelAfter.level > levelInfo(xpBefore).level;
+    const improved = lastPct !== null && pct > lastPct;
     return (
       <Screen>
         <div className="w-full max-w-lg">
-          <p className="text-6xl text-center mb-2 animate-pop">{pct >= 80 ? "🏆" : pct >= 50 ? "💪" : "📚"}</p>
+          {breakLeft !== null ? (
+            <div className="bg-white/10 rounded-2xl p-6 mb-6 animate-pop">
+              <p className="text-5xl mb-2">🧘</p>
+              <p className="text-2xl font-black mb-1">Descanso</p>
+              <p className="text-5xl font-black tabular-nums">
+                {Math.floor(breakLeft / 60)}:{String(breakLeft % 60).padStart(2, "0")}
+              </p>
+              <p className="text-sm opacity-80 mt-2">Levántate, bebe agua, estira un poco. Tu cerebro guarda lo aprendido mientras descansas.</p>
+              <button onClick={() => { setBreakLeft(null); setSuggestBreak(false); }} className="mt-4 font-bold opacity-80">
+                Terminar descanso
+              </button>
+            </div>
+          ) : (
+            suggestBreak && (
+              <div className="bg-k-blue rounded-2xl p-4 mb-6 animate-pop">
+                <p className="font-black text-lg">Llevas más de 15 minutos concentrado 💪</p>
+                <p className="text-sm opacity-90 mb-3">Un descanso corto ayuda a recordar mejor.</p>
+                <div className="flex gap-2 justify-center">
+                  <button onClick={() => setBreakLeft(BREAK_MINUTES * 60)} className="rounded-xl bg-white text-k-blue font-black px-4 py-2">
+                    Descansar {BREAK_MINUTES} min
+                  </button>
+                  <button onClick={() => setSuggestBreak(false)} className="rounded-xl bg-white/20 font-bold px-4 py-2">Seguir</button>
+                </div>
+              </div>
+            )
+          )}
+          <p className="text-6xl text-center mb-2 animate-pop">{levelUp ? "🎉" : pct >= 80 ? "🏆" : pct >= 50 ? "💪" : "🌱"}</p>
+          {levelUp && levelAfter && (
+            <p className="text-center text-2xl font-black text-k-yellow mb-1 animate-pop">
+              ¡Subiste al nivel {levelAfter.level} · {levelAfter.name}!
+            </p>
+          )}
           <p className="text-center text-4xl font-black">{score.toLocaleString("es")} pts</p>
-          <p className="text-center text-lg opacity-90 mb-6">
-            {correctCount} de {results.length} correctas ({pct}%)
-            {pct >= 80 ? " · ¡Excelente!" : pct >= 50 ? " · ¡Vas bien!" : " · Repasemos lo que falló"}
+          <p className="text-center font-bold text-k-yellow">+{xpGained} XP</p>
+          <p className="text-center text-lg opacity-90 mb-1">
+            Acertaste {correctCount} de {results.length} ({pct}%)
+          </p>
+          {/* Siempre en positivo: se compara solo con su partida anterior, nunca con otros. */}
+          <p className="text-center opacity-90 mb-6">
+            {improved
+              ? `¡Mejoraste! La vez anterior fue ${lastPct}% 🚀`
+              : pct >= 80
+                ? "¡Excelente! Esto ya lo dominas."
+                : pct >= 50
+                  ? "¡Vas bien! Un repaso más y lo tienes."
+                  : "Cada fallo de hoy es una pregunta que mañana sabrás. 📚"}
           </p>
           {missed.length > 0 && (
             <div className="bg-white/10 rounded-2xl p-4 mb-6 space-y-3 max-h-[40dvh] overflow-y-auto text-left">
-              <p className="font-black">Para repasar:</p>
+              <p className="font-black">Para aprender hoy:</p>
               {missed.map((r) => (
                 <div key={r.question.id} className="text-sm">
                   <p className="font-bold">{r.question.prompt}</p>
                   <p className="text-green-300">✓ {r.question.options[r.question.correct_index]}</p>
-                  {r.chosen !== null && r.question.option_feedback[r.chosen] && (
-                    <p className="text-red-300">✕ {r.chosenText}: {r.question.option_feedback[r.chosen]}</p>
+                  {r.question.option_feedback[r.chosen] && (
+                    <p className="text-orange-200">💡 {r.chosenText}: {r.question.option_feedback[r.chosen]}</p>
                   )}
                   <p className="opacity-80 italic">{r.question.explanation}</p>
                 </div>
               ))}
             </div>
           )}
+          {passage?.summary && <ReadingSummary key={passage.id} passageId={passage.id} prompt={passage.summary.prompt} />}
           <div className="flex flex-col gap-3">
             {missed.length > 0 && (
               <button onClick={() => restart(shuffle(missed.map((r) => r.question)))} className="rounded-xl bg-k-yellow font-black py-3">
-                🔁 Repetir las {missed.length} falladas
+                🔁 Intentar otra vez las {missed.length} que faltan
               </button>
             )}
             <button onClick={() => restart(missedMode ? shuffle(questions) : orderByDifficulty(questions))} className="rounded-xl bg-white/20 font-black py-3">
@@ -318,24 +467,40 @@ function Game() {
         <span>{score.toLocaleString("es")} pts {streak >= 2 && `🔥${streak}`}</span>
       </div>
 
-      <div className="bg-white text-gray-900 rounded-2xl p-5 min-h-32 flex items-center justify-center text-center shadow-lg">
+      <div className="bg-white text-gray-900 rounded-2xl p-5 min-h-32 flex flex-col items-center justify-center text-center shadow-lg">
         <p className="text-xl sm:text-2xl font-extrabold">{q.prompt}</p>
+        {q.passages && (
+          <button onClick={() => setShowText(true)} className="mt-3 rounded-full bg-k-purple/10 text-k-purple font-bold px-4 py-1">
+            📖 Ver texto
+          </button>
+        )}
       </div>
 
-      {phase === "question" && (
-        <div className="flex justify-center">
-          <span className={`size-14 rounded-full flex items-center justify-center text-2xl font-black ${timeLeft <= 5 ? "bg-k-red animate-pulse" : "bg-white/20"}`}>
-            {timeLeft}
-          </span>
+      {showText && q.passages && (
+        <div className="fixed inset-0 z-10 bg-k-purple p-3 flex flex-col gap-3">
+          <ReadingText title={q.passages.title} body={q.passages.body} />
+          <button onClick={() => setShowText(false)} className="rounded-xl bg-white text-k-purple font-black py-4 text-xl">
+            Volver a la pregunta
+          </button>
+        </div>
+      )}
+
+      {phase === "think" && (
+        <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center animate-pop">
+          <p className="text-5xl">🧠</p>
+          <p className="text-lg font-bold opacity-90 max-w-xs">Intenta recordar la respuesta antes de ver las opciones. Sin prisa.</p>
+          <button onClick={() => setPhase("question")} className="rounded-xl bg-white text-k-purple font-black py-4 px-8 text-xl">
+            Ya lo pensé → ver opciones
+          </button>
         </div>
       )}
 
       {phase === "feedback" && last && (
-        <div className={`rounded-2xl p-4 text-center animate-pop ${last.correct ? "bg-k-green" : "bg-k-red"}`}>
+        <div className={`rounded-2xl p-4 text-center animate-pop ${last.correct ? "bg-k-green" : "bg-k-blue"}`}>
           <p className="text-2xl font-black">
-            {last.correct ? `¡Correcto! +${last.points}` : last.chosen === null ? "⏰ Se acabó el tiempo" : "Incorrecto"}
+            {last.correct ? `¡Correcto! +${last.points}` : `Casi 💡 +${last.points} por intentarlo`}
           </p>
-          {!last.correct && last.chosen !== null && q.option_feedback[last.chosen] && (
+          {!last.correct && q.option_feedback[last.chosen] && (
             <p className="text-sm mt-1">Elegiste «{last.chosenText}»: {q.option_feedback[last.chosen]}</p>
           )}
           {!last.correct && <p className="font-bold mt-1">Respuesta: {q.options[q.correct_index]}</p>}
@@ -343,7 +508,7 @@ function Game() {
         </div>
       )}
 
-      <div className={`grid gap-3 flex-1 ${q.options.length === 2 ? "grid-cols-2" : "grid-cols-1 sm:grid-cols-2"}`}>
+      {phase !== "think" && <div className={`grid gap-3 flex-1 ${q.options.length === 2 ? "grid-cols-2" : "grid-cols-1 sm:grid-cols-2"}`}>
         {q.options.map((option, i) => {
           const style = ANSWER_STYLES[i % ANSWER_STYLES.length];
           const dim = phase === "feedback" && i !== q.correct_index && i !== last?.chosen;
@@ -361,7 +526,7 @@ function Game() {
             </button>
           );
         })}
-      </div>
+      </div>}
 
       {phase === "feedback" && (
         <button onClick={next} className="rounded-xl bg-white text-k-purple font-black py-4 text-xl">
@@ -369,6 +534,15 @@ function Game() {
         </button>
       )}
     </main>
+  );
+}
+
+function ReadingText({ title, body }: { title: string; body: string }) {
+  return (
+    <div className="flex-1 overflow-y-auto bg-white text-gray-900 rounded-2xl p-5 shadow-lg text-left">
+      <p className="text-2xl font-black mb-3">{title}</p>
+      <p className="text-lg leading-relaxed whitespace-pre-line">{body}</p>
+    </div>
   );
 }
 
