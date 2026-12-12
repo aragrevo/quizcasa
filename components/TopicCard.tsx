@@ -5,7 +5,7 @@ export function TopicCard({ topic: t, count }: { topic: Topic; count: number }) 
   return (
     <div className="flex items-center gap-3 rounded-2xl bg-card p-5 ring-1 ring-white/10 shadow-sm">
       <Link href={`/tema/${t.id}`} className="flex-1 min-w-0 active:opacity-70">
-        <p className="text-xs font-semibold uppercase tracking-[0.15em] text-muted mb-1">Tema</p>
+        <p className="text-xs font-semibold uppercase tracking-[0.15em] text-muted mb-1">{t.kind === "lectura" ? "📖 Lectura" : "Tema"}</p>
         <p className="text-lg font-extrabold leading-snug">{t.title}</p>
         <p className="text-sm text-muted mt-1">
           {count} pregunta{count === 1 ? "" : "s"}

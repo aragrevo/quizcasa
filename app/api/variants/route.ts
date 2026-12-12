@@ -37,11 +37,17 @@ export async function POST(request: Request) {
   const sources = (qs ?? []) as Question[];
   if (!topic || !sources.length) return NextResponse.json({ error: "Preguntas no encontradas" }, { status: 404 });
 
+  // En comprensión lectora la variante debe basarse en el mismo texto.
+  const passageIds = [...new Set(sources.map((q) => q.passage_id).filter((id) => id !== null))];
+  const { data: passages } = passageIds.length
+    ? await supabase.from("passages").select("body").in("id", passageIds)
+    : { data: [] };
+
   const prompt = buildVariantsPrompt({
     subject: (topic.subjects as unknown as { name: string } | null)?.name ?? "",
     topic: topic.title,
     questions: sources,
-    notes: (photos ?? []).map((p) => p.extracted_text as string),
+    notes: [...(photos ?? []).map((p) => p.extracted_text as string), ...(passages ?? []).map((p) => p.body as string)],
   });
 
   let text: string | undefined;
@@ -81,7 +87,14 @@ export async function POST(request: Request) {
     used.add(v.source);
     replaced.push(src.id);
     // Mismo concepto: hereda el estado Leitner de la original.
-    rows.push({ ...row, variant_of: src.variant_of ?? src.id, box: src.box, next_review: src.next_review });
+    rows.push({
+      ...row,
+      variant_of: src.variant_of ?? src.id,
+      box: src.box,
+      next_review: src.next_review,
+      passage_id: src.passage_id,
+      skill: src.skill,
+    });
   }
   if (!rows.length) return NextResponse.json({ error: "No se pudo crear ninguna variante válida" }, { status: 502 });
 
@@ -90,7 +103,7 @@ export async function POST(request: Request) {
   const { data: inserted, error: insertError } = await supabase
     .from("questions")
     .insert(rows)
-    .select("*, topics(title, subjects(name))");
+    .select("*, topics(title, subjects(name)), passages(title, body)");
   if (insertError) return NextResponse.json({ error: insertError.message }, { status: 500 });
 
   const { error: retireError } = await supabase.from("questions").update({ retired: true }).in("id", replaced);

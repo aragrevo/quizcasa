@@ -1,5 +1,14 @@
 # Comprensión lectora en QuizCasa
 
+> **Estado: implementada** (diciembre 2026) con estos cambios respecto a lo de abajo:
+> - Migración `0006_lectura.sql` (la 0002 ya era de variantes). Añade también `passages.summary`, `passages.level` y `questions.skill`.
+> - Sin temporizador: el juego ya no tiene tiempo por pregunta, así que la regla de 45 s desaparece.
+> - El texto inventado lo crea Gemini (`POST /api/lectura`), no Claude; el de fotos sigue por `/api/generate` (Claude) o el camino manual.
+> - Cada lectura acaba con una pregunta escrita ("explícalo con tus palabras") que corrige Gemini con `buildGradePrompt` (`PATCH /api/lectura`).
+> - Longitud adaptativa: `READING_LEVEL_WORDS` (150–450 palabras); sube si acertó ≥80% del texto anterior y baja si <50%.
+> - Cada pregunta lleva `skill` (idea principal, inferencia…) y el panel muestra el acierto por habilidad.
+> - Las preguntas de lectura no se editan en la página del tema (solo se borra la lectura entera).
+
 ## Contexto
 Hoy un tema = apuntes → preguntas sueltas que se responden de memoria en 20 s. En comprensión lectora las preguntas dependen de **un texto concreto** que el alumno debe leer y poder consultar; sin ese texto las preguntas no tienen sentido. Decisiones del usuario:
 - El texto puede venir de **fotos** (lectura del libro/ficha) **o generarlo Claude** (práctica ilimitada).

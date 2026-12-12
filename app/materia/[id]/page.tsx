@@ -17,6 +17,7 @@ export default function SubjectPage() {
   const [topics, setTopics] = useState<TopicRow[]>([]);
   const [title, setTitle] = useState("");
   const [examDate, setExamDate] = useState("");
+  const [kind, setKind] = useState<Topic["kind"]>("apuntes");
 
   async function load() {
     const [{ data: s }, { data: t }] = await Promise.all([
@@ -37,7 +38,7 @@ export default function SubjectPage() {
     if (!title.trim()) return;
     const { data } = await supabase
       .from("topics")
-      .insert({ subject_id: id, title: title.trim(), exam_date: examDate || null })
+      .insert({ subject_id: id, title: title.trim(), exam_date: examDate || null, kind })
       .select()
       .single();
     if (data) router.push(`/tema/${data.id}`);
@@ -59,8 +60,28 @@ export default function SubjectPage() {
         <h1 className="text-3xl font-black">{subject.name}</h1>
       </div>
 
-      <form onSubmit={addTopic} className="flex flex-col sm:flex-row gap-2 mb-6">
-        <input className={inputClass} placeholder="Nuevo tema (ej: La Revolución Francesa)" value={title} onChange={(e) => setTitle(e.target.value)} />
+      <form onSubmit={addTopic} className="flex flex-col sm:flex-row sm:flex-wrap gap-2 mb-6">
+        <div className="flex gap-2 sm:basis-full" role="radiogroup" aria-label="Tipo de tema">
+          {(
+            [
+              ["apuntes", "📝 Apuntes", "Fotos de los apuntes o del libro"],
+              ["lectura", "📖 Lectura", "Comprensión lectora con textos"],
+            ] as const
+          ).map(([value, label, hint]) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={kind === value}
+              onClick={() => setKind(value)}
+              className={`flex-1 rounded-xl border-2 px-3 py-2 text-left transition ${kind === value ? "border-k-purple bg-k-purple/20" : "border-white/15"}`}
+            >
+              <span className="block font-extrabold">{label}</span>
+              <span className="block text-xs text-muted">{hint}</span>
+            </button>
+          ))}
+        </div>
+        <input className={`${inputClass} sm:flex-1`} placeholder={kind === "lectura" ? "Nuevo tema (ej: Textos narrativos)" : "Nuevo tema (ej: La Revolución Francesa)"} value={title} onChange={(e) => setTitle(e.target.value)} />
         <input type="date" className={`${inputClass} sm:w-44`} value={examDate} onChange={(e) => setExamDate(e.target.value)} title="Fecha del examen (opcional)" />
         <button className={buttonClass}>Agregar</button>
       </form>

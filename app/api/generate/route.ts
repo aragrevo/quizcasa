@@ -2,7 +2,17 @@ import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { buildSystemPrompt, QuizSchema, toQuestionRows, type Quiz } from "@/lib/prompts";
+import {
+  buildReadingRequest,
+  buildReadingSystemPrompt,
+  buildSystemPrompt,
+  QuizSchema,
+  ReadingSchema,
+  toQuestionRows,
+  type Quiz,
+  type Reading,
+} from "@/lib/prompts";
+import { saveReading } from "@/lib/reading";
 
 export const maxDuration = 300;
 
@@ -24,7 +34,7 @@ export async function POST(request: Request) {
 
   const { data: topic } = await supabase
     .from("topics")
-    .select("title, subjects(name)")
+    .select("title, kind, subjects(name)")
     .eq("id", topicId)
     .single();
   if (!topic) return NextResponse.json({ error: "Tema no encontrado" }, { status: 404 });
@@ -57,25 +67,42 @@ export async function POST(request: Request) {
 
   const subject = (topic.subjects as unknown as { name: string } | null)?.name ?? "";
 
-  let quiz: Quiz;
+  // Tema de lectura: las fotos son un texto; se transcribe y se pregunta sobre él.
+  const isReading = topic.kind === "lectura";
+
+  let quiz: Quiz | Reading;
   try {
-    const response = await anthropic.beta.messages.parse({
+    const request = {
       model: "claude-opus-5-5",
       max_tokens: 16000,
       betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-      output_config: { effort: "medium", format: betaZodOutputFormat(QuizSchema) },
-      system: buildSystemPrompt(),
+      fallbacks: "default" as const,
       messages: [
         {
-          role: "user",
+          role: "user" as const,
           content: [
             ...images,
-            { type: "text", text: `Materia: ${subject}\nTema: ${topic.title}\n\nGenera el quiz.` },
+            {
+              type: "text" as const,
+              text: isReading
+                ? buildReadingRequest(subject, topic.title, null)
+                : `Materia: ${subject}\nTema: ${topic.title}\n\nGenera el quiz.`,
+            },
           ],
         },
       ],
-    });
+    };
+    const response = isReading
+      ? await anthropic.beta.messages.parse({
+          ...request,
+          output_config: { effort: "medium", format: betaZodOutputFormat(ReadingSchema) },
+          system: buildReadingSystemPrompt(),
+        })
+      : await anthropic.beta.messages.parse({
+          ...request,
+          output_config: { effort: "medium", format: betaZodOutputFormat(QuizSchema) },
+          system: buildSystemPrompt(),
+        });
 
     if (response.stop_reason === "refusal") {
       return NextResponse.json({ error: "Claude no pudo procesar estas fotos" }, { status: 422 });
@@ -97,6 +124,15 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: `Error de Claude (${error.status}): ${detail ?? error.message}` }, { status: 502 });
     }
     throw error;
+  }
+
+  if ("passage" in quiz) {
+    try {
+      const created = await saveReading(supabase, topicId, quiz, { photoIds: photos.map((p) => p.id) });
+      return NextResponse.json({ created });
+    } catch (error) {
+      return NextResponse.json({ error: (error as Error).message }, { status: 500 });
+    }
   }
 
   const rows = toQuestionRows(quiz, topicId);
